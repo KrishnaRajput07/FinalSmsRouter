@@ -75,6 +75,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/NdoleStudio/httpsms/pkg/handlers"
+	"github.com/NdoleStudio/httpsms/pkg/sms"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
 	mongoDriver "go.mongodb.org/mongo-driver/v2/mongo"
@@ -158,6 +159,8 @@ func NewContainer(projectID string, version string) (container *Container) {
 
 	container.RegisterMarketingListeners()
 	container.RegisterWebsocketListeners()
+
+	container.RegisterSmsRoutes()
 
 	// this has to be last since it registers the /* route
 	container.RegisterSwaggerRoutes()
@@ -413,6 +416,8 @@ ALTER TABLE discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (
 	if err = db.AutoMigrate(&entities.PhoneAPIKey{}); err != nil {
 		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.PhoneAPIKey{}))
 	}
+
+	container.migrateSmsEntities(db)
 
 	return container.db
 }
@@ -1976,4 +1981,133 @@ func consoleLogger(skipFrameCount int) *zerodriver.Logger {
 
 func isLocal() bool {
 	return os.Getenv("ENV") == "local"
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Setu SMS hospital-availability feature
+// ─────────────────────────────────────────────────────────────────────────────
+
+// StaffPhoneRepository creates a new instance of repositories.StaffPhoneRepository
+func (container *Container) StaffPhoneRepository() repositories.StaffPhoneRepository {
+	container.logger.Debug("creating repositories.StaffPhoneRepository")
+	return repositories.NewGormStaffPhoneRepository(
+		container.Logger(),
+		container.Tracer(),
+		container.DB(),
+	)
+}
+
+// SmsLogRepository creates a new instance of repositories.SmsLogRepository
+func (container *Container) SmsLogRepository() repositories.SmsLogRepository {
+	container.logger.Debug("creating repositories.SmsLogRepository")
+	return repositories.NewGormSmsLogRepository(
+		container.Logger(),
+		container.Tracer(),
+		container.DB(),
+	)
+}
+
+// HospitalRepository creates a new instance of repositories.HospitalRepository
+func (container *Container) HospitalRepository() repositories.HospitalRepository {
+	container.logger.Debug("creating repositories.HospitalRepository")
+	return repositories.NewGormHospitalRepository(
+		container.Logger(),
+		container.Tracer(),
+		container.DB(),
+	)
+}
+
+// StaffPhoneRegistry creates a new instance of sms.StaffPhoneRegistry
+func (container *Container) StaffPhoneRegistry() *sms.StaffPhoneRegistry {
+	container.logger.Debug("creating sms.StaffPhoneRegistry")
+	return sms.NewStaffPhoneRegistry(
+		container.Logger(),
+		container.Tracer(),
+		container.StaffPhoneRepository(),
+	)
+}
+
+// SmsParserService creates a new instance of sms.SmsParserService
+func (container *Container) SmsParserService() *sms.SmsParserService {
+	container.logger.Debug("creating sms.SmsParserService")
+	return sms.NewSmsParserService(container.Logger(), container.Tracer())
+}
+
+// SmsResponderService creates a new instance of sms.SmsResponderService
+func (container *Container) SmsResponderService() *sms.SmsResponderService {
+	container.logger.Debug("creating sms.SmsResponderService")
+	return sms.NewSmsResponderService(container.Logger(), container.Tracer())
+}
+
+// HospitalMatchingService creates a new instance of sms.HospitalMatchingService
+func (container *Container) HospitalMatchingService() *sms.HospitalMatchingService {
+	container.logger.Debug("creating sms.HospitalMatchingService")
+	return sms.NewHospitalMatchingService(
+		container.Logger(),
+		container.Tracer(),
+		container.HospitalRepository(),
+	)
+}
+
+// SmsRedisClient returns the Redis client used by the SMS rate-limiter.
+// It reuses the existing REDIS_URL environment variable.
+func (container *Container) SmsRedisClient() *redis.Client {
+	container.logger.Debug("creating SMS redis.Client")
+	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
+	if err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot parse REDIS_URL for SMS rate limiter"))
+	}
+	return redis.NewClient(opt)
+}
+
+// SmsInboundService creates a new instance of sms.SmsInboundService
+func (container *Container) SmsInboundService() *sms.SmsInboundService {
+	container.logger.Debug("creating sms.SmsInboundService")
+	return sms.NewSmsInboundService(
+		container.Logger(),
+		container.Tracer(),
+		container.SmsRedisClient(),
+		container.StaffPhoneRegistry(),
+		container.SmsParserService(),
+		container.SmsResponderService(),
+		container.HospitalMatchingService(),
+		container.SmsLogRepository(),
+		container.MessageService(),
+		os.Getenv("SMS_OWNER_PHONE"),   // E.164 number of the Android phone, e.g. +918252134851
+		entities.UserID(os.Getenv("SMS_OWNER_USER_ID")),
+	)
+}
+
+// SmsHandler creates a new instance of handlers.SmsHandler
+func (container *Container) SmsHandler() *handlers.SmsHandler {
+	container.logger.Debug("creating handlers.SmsHandler")
+	return handlers.NewSmsHandler(
+		container.Logger(),
+		container.Tracer(),
+		container.SmsInboundService(),
+		os.Getenv("SMS_WEBHOOK_SECRET"),
+	)
+}
+
+// RegisterSmsRoutes registers the inbound SMS webhook route
+func (container *Container) RegisterSmsRoutes() {
+	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.SmsHandler{}))
+	container.SmsHandler().RegisterRoutes(container.App())
+}
+
+// migrateSmsEntities runs GORM AutoMigrate for the SMS feature tables.
+// Called automatically from DB() if DATABASE_MIGRATION_SKIP is not set.
+func (container *Container) migrateSmsEntities(db *gorm.DB) {
+	if err := db.AutoMigrate(&entities.StaffPhone{}); err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.StaffPhone{}))
+	}
+	if err := db.AutoMigrate(&entities.SmsLog{}); err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.SmsLog{}))
+	}
+	if err := db.AutoMigrate(&entities.Hospital{}); err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Hospital{}))
+	}
+	if err := db.AutoMigrate(&entities.CapacityUnit{}); err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.CapacityUnit{}))
+	}
 }
